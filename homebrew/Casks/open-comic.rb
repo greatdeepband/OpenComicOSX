@@ -8,8 +8,8 @@
 #   brew install --cask ./homebrew/Casks/open-comic.rb
 
 class OpenComic < Cask
-  version "0.15.2"
-  sha256 "16277a56a31183cfccdd9af115e301c0958b119eb9ffcfb9b512ebee59fc1043"
+  version "0.17.1"
+  sha256 "a944f4fcd5d8e9c51da227f2146b78af4aa59495be3be7d9473ad177588269f1"
 
   url "https://github.com/greatdeepband/OpenComicOSX/releases/download/v#{version}/OpenComic-#{version}.zip"
   name "Open Comic"
