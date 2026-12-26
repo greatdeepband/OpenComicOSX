@@ -32,7 +32,7 @@ DIST="$PKG/dist"
 APP="$DIST/OpenComic.app"
 VERSION="$(cat "$PKG/VERSION")"
 # Release-asset naming convention: OpenComic-<version>.zip (the Homebrew cask
-# at homebrew/Formula/open-comic.rb downloads exactly this name).
+# at Casks/open-comic.rb downloads exactly this name).
 ZIP="$DIST/OpenComic-${VERSION}.zip"
 
 # --- Signing configuration -------------------------------------------------
@@ -225,16 +225,6 @@ if [ "${NOTARIZE:-}" = "1" ]; then
         exit 1
     fi
     PROFILE="${NOTARY_PROFILE:-OpenComic}"
-    # Local, OFFLINE existence check (notarytool stores the profile as a generic-password item).
-    # Avoids `notarytool history`, which is a network round-trip when the profile exists and
-    # would give a false "not found" on any transient network/credential problem.
-    if ! security find-generic-password -s "com.apple.gke.notary.tool" -a "$PROFILE" >/dev/null 2>&1; then
-        echo "ERROR: notarytool profile '$PROFILE' not found in the keychain. Create it once with:" >&2
-        echo "  xcrun notarytool store-credentials \"$PROFILE\" \\" >&2
-        echo "    --key AuthKey_XXXXXX.p8 --key-id <KEY_ID> --issuer <ISSUER_ID>" >&2
-        exit 1
-    fi
-
     echo "==> Submitting to Apple notary service (profile: $PROFILE)"
     # Capture the exit code WITHOUT letting set -e abort before we can show the log/error.
     SUBMIT_RC=0

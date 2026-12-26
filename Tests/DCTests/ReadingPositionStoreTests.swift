@@ -16,7 +16,7 @@ final class ReadingPositionStoreTests: XCTestCase {
     private let allKeys = [
         "readingPositions",
         "readingModes",
-        "scrollOffsets",
+        "readingPageFractions",
         "pageCounts"
     ]
 
@@ -52,6 +52,13 @@ final class ReadingPositionStoreTests: XCTestCase {
         XCTAssertEqual(ReadingPositionStore.page(for: testURL1), 42)
     }
 
+    func testFirstPageStandsAloneUnlessTurnedOff() {
+        XCTAssertTrue(ReadingPositionStore.firstPageAlone(for: testURL1))
+        ReadingPositionStore.save(firstPageAlone: false, for: testURL1)
+        XCTAssertFalse(ReadingPositionStore.firstPageAlone(for: testURL1))
+        ReadingPositionStore.save(firstPageAlone: true, for: testURL1)
+    }
+
     func testPagesAreScopedPerURL() {
         ReadingPositionStore.save(page: 10, for: testURL1)
         ReadingPositionStore.save(page: 99, for: testURL2)
@@ -61,13 +68,13 @@ final class ReadingPositionStoreTests: XCTestCase {
 
     // MARK: - Scroll offset
 
-    func testScrollOffsetDefaultsToNil() {
-        XCTAssertNil(ReadingPositionStore.scrollOffset(for: testURL1))
+    func testPageFractionDefaultsToZero() {
+        XCTAssertEqual(ReadingPositionStore.pageFraction(for: testURL1), 0)
     }
 
-    func testScrollOffsetRoundTrip() {
-        ReadingPositionStore.save(scrollOffset: 0.375, for: testURL1)
-        XCTAssertEqual(ReadingPositionStore.scrollOffset(for: testURL1) ?? -1, 0.375, accuracy: 1e-9)
+    func testPageFractionRoundTrip() {
+        ReadingPositionStore.save(pageFraction: 0.375, for: testURL1)
+        XCTAssertEqual(ReadingPositionStore.pageFraction(for: testURL1), 0.375, accuracy: 1e-9)
     }
 
     // MARK: - Progress

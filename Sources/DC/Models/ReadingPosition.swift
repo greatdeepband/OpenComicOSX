@@ -1,187 +1,149 @@
 import Foundation
 
-/// Persists the last-read page and reading mode for each comic file.
-/// Stored in UserDefaults keyed by the comic file path.
-struct ReadingPositionStore {
-    private static let pageKey = "readingPositions"
-    private static let modeKey = "readingModes"
+/// One `[comic path: value]` dictionary in UserDefaults.
+///
+/// Reads are served from memory. The library asks for the page, page count and
+/// status of every comic it shows, and `UserDefaults.dictionary(forKey:)`
+/// re-bridges the whole dictionary on each call, which made a grid of a few
+/// thousand comics do several full copies per card. Writes go straight through,
+/// so nothing is lost if the app dies.
+final class ComicDictionary<Value> {
+    let key: String
+    private var cache: [String: Value]?
+    private let lock = NSLock()
+
+    init(_ key: String) { self.key = key }
+
+    private func load(_ defaults: UserDefaults) -> [String: Value] {
+        (defaults.dictionary(forKey: key) as? [String: Value]) ?? [:]
+    }
+
+    /// Only the app's own defaults are cached; test suites read directly.
+    func all(_ defaults: UserDefaults = .standard) -> [String: Value] {
+        guard defaults === UserDefaults.standard, !AppPaths.isRunningTests else { return load(defaults) }
+        lock.lock(); defer { lock.unlock() }
+        if let cache { return cache }
+        let loaded = load(defaults)
+        cache = loaded
+        return loaded
+    }
+
+    func value(_ path: String, _ defaults: UserDefaults = .standard) -> Value? { all(defaults)[path] }
+
+    func set(_ value: Value?, _ path: String, _ defaults: UserDefaults = .standard) {
+        var dict = all(defaults)
+        dict[path] = value
+        if defaults === UserDefaults.standard {
+            lock.lock(); cache = dict; lock.unlock()
+        }
+        defaults.set(dict, forKey: key)
+    }
+
+    func forget() { lock.lock(); cache = nil; lock.unlock() }
+}
+
+/// What the app remembers about each comic: where you stopped, how you read it,
+/// bookmarks and read status. Keyed by the comic's file path.
+enum ReadingPositionStore {
+    private static let pages = ComicDictionary<Int>("readingPositions")
+    private static let pageFractions = ComicDictionary<Double>("readingPageFractions")
+    private static let pageCounts = ComicDictionary<Int>("pageCounts")
+    private static let modes = ComicDictionary<String>("readingModes")
+    private static let directions = ComicDictionary<String>("readingDirection")
+    private static let coverPairing = ComicDictionary<Bool>("firstPageAlone")
+    private static let bookmarkLists = ComicDictionary<[Int]>("bookmarks")
+    private static let statusOverrides = ComicDictionary<String>("readStatusOverrides")
+    private static let lastOpened = ComicDictionary<Date>("lastOpened")
+    private static let lastDirectionKey = "lastReadingDirection"
+
+    /// Drops the in-memory copies after something else rewrote the defaults.
+    static func reloadFromDefaults() {
+        pages.forget(); pageFractions.forget(); pageCounts.forget(); modes.forget(); directions.forget()
+        coverPairing.forget(); bookmarkLists.forget(); statusOverrides.forget(); lastOpened.forget()
+    }
 
     // MARK: - Page
 
-    private static func loadPages() -> [String: Int] {
-        (UserDefaults.standard.dictionary(forKey: pageKey) as? [String: Int]) ?? [:]
-    }
+    static func save(page: Int, for url: URL) { pages.set(page, url.path) }
+    static func page(for url: URL) -> Int { pages.value(url.path) ?? 0 }
 
-    static func save(page: Int, for url: URL) {
-        var store = loadPages()
-        store[url.path] = page
-        UserDefaults.standard.set(store, forKey: pageKey)
-    }
-
-    static func page(for url: URL) -> Int {
-        loadPages()[url.path] ?? 0
-    }
+    /// How far down that page the top of the window was (0…1), for the scrolling modes.
+    static func save(pageFraction: Double, for url: URL) { pageFractions.set(pageFraction, url.path) }
+    static func pageFraction(for url: URL) -> Double { pageFractions.value(url.path) ?? 0 }
 
     /// Returns reading progress as a fraction (0.0 – 1.0) for the given comic.
     static func progress(for url: URL, totalPages: Int) -> Double {
         guard totalPages > 1 else { return 0 }
-        let page = page(for: url)
-        return Double(page) / Double(totalPages - 1)
+        return Double(page(for: url)) / Double(totalPages - 1)
     }
 
-    // MARK: - Scroll offset (for vertical modes)
-
-    private static let offsetKey = "scrollOffsets"
-
-    private static func loadOffsets() -> [String: Double] {
-        (UserDefaults.standard.dictionary(forKey: offsetKey) as? [String: Double]) ?? [:]
-    }
-
-    static func save(scrollOffset: Double, for url: URL) {
-        var store = loadOffsets()
-        store[url.path] = scrollOffset
-        UserDefaults.standard.set(store, forKey: offsetKey)
-    }
-
-    static func scrollOffset(for url: URL) -> Double? {
-        loadOffsets()[url.path]
-    }
-
-    // MARK: - Scroll pagesPerRow (layout companion for scroll offset)
-
-    private static let pagesPerRowKey = "scrollPagesPerRow"
-
-    private static func loadScrollPagesPerRow(defaults: UserDefaults) -> [String: Int] {
-        (defaults.dictionary(forKey: pagesPerRowKey) as? [String: Int]) ?? [:]
-    }
-
-    static func save(scrollPagesPerRow: Int, for url: URL, defaults: UserDefaults = .standard) {
-        var store = loadScrollPagesPerRow(defaults: defaults)
-        store[url.path] = scrollPagesPerRow
-        defaults.set(store, forKey: pagesPerRowKey)
-    }
-
-    static func scrollPagesPerRow(for url: URL, defaults: UserDefaults = .standard) -> Int? {
-        loadScrollPagesPerRow(defaults: defaults)[url.path]
-    }
-
-    /// Returns true only when the saved layout matches the current one so the
-    /// saved fraction is meaningful. A nil companion (legacy save with no
-    /// pagesPerRow recorded) is treated as a mismatch → page-based fallback.
-    static func shouldUseSavedOffset(savedPagesPerRow: Int?, currentPagesPerRow: Int) -> Bool {
-        guard let s = savedPagesPerRow else { return false }
-        return s == currentPagesPerRow
-    }
-
-    // MARK: - Page count (for stats)
-
-    private static let pageCountKey = "pageCounts"
-
-    private static func loadPageCounts() -> [String: Int] {
-        (UserDefaults.standard.dictionary(forKey: pageCountKey) as? [String: Int]) ?? [:]
-    }
+    // MARK: - Page count
 
     static func save(pageCount: Int, for url: URL) {
         guard pageCount > 0 else { return }
-        var store = loadPageCounts()
-        store[url.path] = pageCount
-        UserDefaults.standard.set(store, forKey: pageCountKey)
+        pageCounts.set(pageCount, url.path)
     }
 
-    static func pageCount(for url: URL) -> Int {
-        loadPageCounts()[url.path] ?? 0
-    }
+    static func pageCount(for url: URL) -> Int { pageCounts.value(url.path) ?? 0 }
+    static func totalPagesRead() -> Int { pageCounts.all().values.reduce(0, +) }
 
-    static func totalPagesRead() -> Int {
-        loadPageCounts().values.reduce(0, +)
-    }
+    // MARK: - Last opened
 
-    // MARK: - Reading mode
+    static func markOpened(_ url: URL, at date: Date = Date()) { lastOpened.set(date, url.path) }
+    static func lastOpened(_ url: URL) -> Date? { lastOpened.value(url.path) }
 
-    private static func loadModes() -> [String: String] {
-        (UserDefaults.standard.dictionary(forKey: modeKey) as? [String: String]) ?? [:]
-    }
+    // MARK: - Reading mode, direction, page pairing
 
-    static func save(mode: String, for url: URL) {
-        var store = loadModes()
-        store[url.path] = mode
-        UserDefaults.standard.set(store, forKey: modeKey)
-    }
-
-    static func mode(for url: URL) -> String? {
-        loadModes()[url.path]
-    }
-
-    // MARK: - Reading direction (per-comic + sticky global)
-
-    private static let directionKey = "readingDirection"
-    private static let lastDirectionKey = "lastReadingDirection"
+    static func save(mode: String, for url: URL) { modes.set(mode, url.path) }
+    static func mode(for url: URL) -> String? { modes.value(url.path) }
 
     static func readingDirection(for url: URL, defaults: UserDefaults = .standard) -> String? {
-        (defaults.dictionary(forKey: directionKey) as? [String: String])?[url.path]
+        directions.value(url.path, defaults)
     }
 
     static func saveReadingDirection(_ dir: String, for url: URL, defaults: UserDefaults = .standard) {
-        var store = (defaults.dictionary(forKey: directionKey) as? [String: String]) ?? [:]
-        store[url.path] = dir
-        defaults.set(store, forKey: directionKey)
+        directions.set(dir, url.path, defaults)
         defaults.set(dir, forKey: lastDirectionKey)
+    }
+
+    /// The direction another comic in the same folder was set to, if any.
+    static func directionOfNeighbours(of url: URL) -> String? {
+        let folder = url.deletingLastPathComponent().path + "/"
+        return directions.all().first { $0.key.hasPrefix(folder) && !$0.key.dropFirst(folder.count).contains("/") }?.value
     }
 
     static func lastReadingDirection(defaults: UserDefaults = .standard) -> String {
         defaults.string(forKey: lastDirectionKey) ?? "ltr"
     }
 
-    // MARK: - Bookmarks (per-comic; user intent — NOT cleared by clearAllCache)
+    /// Whether page 1 stands alone in the two-page modes, as a cover does in print.
+    static func firstPageAlone(for url: URL) -> Bool { coverPairing.value(url.path) ?? true }
+    static func save(firstPageAlone: Bool, for url: URL) { coverPairing.set(firstPageAlone, url.path) }
 
-    private static let bookmarksKey = "bookmarks"
+    // MARK: - Bookmarks (user intent: never cleared with caches or progress)
 
-    /// Returns the sorted list of bookmarked page indices for `url`.
     static func bookmarks(for url: URL, defaults: UserDefaults = .standard) -> [Int] {
-        let store = (defaults.dictionary(forKey: bookmarksKey) as? [String: [Int]]) ?? [:]
-        return store[url.path] ?? []
+        bookmarkLists.value(url.path, defaults) ?? []
     }
 
-    /// Returns `true` when `page` is bookmarked for `url`.
     static func isBookmarked(page: Int, for url: URL, defaults: UserDefaults = .standard) -> Bool {
         bookmarks(for: url, defaults: defaults).contains(page)
     }
 
-    /// Adds `page` to the bookmark list if absent, removes it if present.
-    /// The stored list is always sorted ascending.
+    /// Adds `page` if absent, removes it if present. The stored list stays sorted.
     static func toggleBookmark(page: Int, for url: URL, defaults: UserDefaults = .standard) {
-        var store = (defaults.dictionary(forKey: bookmarksKey) as? [String: [Int]]) ?? [:]
-        var pages = store[url.path] ?? []
-        if let idx = pages.firstIndex(of: page) {
-            pages.remove(at: idx)
-        } else {
-            pages.append(page)
-            pages.sort()
-        }
-        store[url.path] = pages
-        defaults.set(store, forKey: bookmarksKey)
+        var list = bookmarks(for: url, defaults: defaults)
+        if let i = list.firstIndex(of: page) { list.remove(at: i) } else { list.append(page); list.sort() }
+        bookmarkLists.set(list, url.path, defaults)
     }
 
-    // MARK: - Read-status overrides (per-comic; user intent — NOT cleared by clearAllCache)
+    // MARK: - Read status set by hand (nil = worked out from the page)
 
-    private static let readStatusOverridesKey = "readStatusOverrides"
-
-    /// Returns the manual read-status override for `url`, or nil when absent (auto-derived).
     static func readStatusOverride(for url: URL, defaults: UserDefaults = .standard) -> ManualStatus? {
-        let store = (defaults.dictionary(forKey: readStatusOverridesKey) as? [String: String]) ?? [:]
-        guard let raw = store[url.standardizedFileURL.path] else { return nil }
-        return ManualStatus(rawValue: raw)
+        statusOverrides.value(url.standardizedFileURL.path, defaults).flatMap(ManualStatus.init(rawValue:))
     }
 
-    /// Persists a manual read-status override for `url`. Pass `nil` to clear (revert to auto-derived).
     static func setReadStatusOverride(_ status: ManualStatus?, for url: URL, defaults: UserDefaults = .standard) {
-        var store = (defaults.dictionary(forKey: readStatusOverridesKey) as? [String: String]) ?? [:]
-        let key = url.standardizedFileURL.path
-        if let status {
-            store[key] = status.rawValue
-        } else {
-            store.removeValue(forKey: key)
-        }
-        defaults.set(store, forKey: readStatusOverridesKey)
+        statusOverrides.set(status?.rawValue, url.standardizedFileURL.path, defaults)
     }
 }

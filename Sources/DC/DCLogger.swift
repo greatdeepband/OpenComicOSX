@@ -11,16 +11,28 @@ import Foundation
 ///
 /// `enabled` is a runtime switch so a release build can still be coaxed into
 /// logging without rebuilding — useful for bug-report triage.
+///
+/// Call sites use `dcLog("…")`, whose argument is only evaluated when logging
+/// is on: a disabled log line costs one Bool read, with no string and no Task.
+#if DEBUG
+let dcLogEnabled = true
+#else
+let dcLogEnabled = ProcessInfo.processInfo.environment["OC_LOG"] != nil
+#endif
+
+@inline(__always)
+func dcLog(_ message: @autoclosure () -> String) {
+    guard dcLogEnabled else { return }
+    let line = message()
+    Task { await DCLogger.shared.log(line) }
+}
+
 actor DCLogger {
     static let shared = DCLogger()
 
     /// Set to true to capture, false to silence. Default differs per
     /// build configuration (see type doc).
-    #if DEBUG
-    var enabled = true
-    #else
-    var enabled = false
-    #endif
+    var enabled = dcLogEnabled
 
     /// Resolved lazily; `nil` means the directory could not be created —
     /// in that case all writes are silently skipped.

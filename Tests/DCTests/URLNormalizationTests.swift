@@ -8,60 +8,26 @@ import XCTest
 @MainActor
 final class URLNormalizationTests: XCTestCase {
 
-    // MARK: - Tombstone: named gallery
+    // MARK: - Removed comics
 
-    /// A URL that the user previously removed from a named gallery (tombstoned)
-    /// must NOT be re-added by addComicFiles.
-    func testTombstonedURLNotReaddedToNamedGallery() {
+    /// Adding a comic by hand lifts an earlier removal, in every gallery.
+    func testAddingByHandLiftsAnEarlierRemoval() {
         let vm = makeIsolatedVM()
-        let url = URL(fileURLWithPath: "/tmp/batman.cbz")
-        let tombstoned = url.standardizedFileURL
-
-        // Create a named (non-imported) gallery and seed its tombstone.
-        let gallery = Gallery(name: "Heroes", deletedComics: [tombstoned])
-        vm.galleries.append(gallery)
-        guard let galleryID = vm.galleries.first?.id else {
-            XCTFail("Gallery must exist"); return
+        let url = URL(fileURLWithPath: "/tmp/batman.cbz").standardizedFileURL
+        for isImported in [false, true] {
+            let gallery = Gallery(name: "Heroes", deletedComics: [url], isImported: isImported)
+            vm.galleries = [gallery]
+            vm.add([url], to: gallery.id)
+            XCTAssertEqual(vm.galleries[0].comics, [url])
+            XCTAssertTrue(vm.galleries[0].deletedComics.isEmpty)
         }
-
-        vm.addComicFiles([url], to: galleryID)
-
-        let updatedGallery = vm.galleries.first(where: { $0.id == galleryID })
-        XCTAssertEqual(updatedGallery?.comics.count, 0,
-            "A tombstoned URL must not be re-added to a named gallery")
     }
 
-    // MARK: - Tombstone: Imported gallery ignores tombstone
-
-    /// The Imported gallery (isImported == true) must allow re-import of a URL
-    /// even if that URL is in its deletedComics set — Imported shelf is not
-    /// governed by the named-gallery tombstone guard.
-    func testTombstonedURLReaddedToImportedGallery() {
-        let vm = makeIsolatedVM()
-        let url = URL(fileURLWithPath: "/tmp/batman.cbz")
-        let tombstoned = url.standardizedFileURL
-
-        // Create an Imported gallery with the URL pre-tombstoned.
-        let gallery = Gallery(name: "Imported", deletedComics: [tombstoned], isImported: true)
-        vm.galleries.append(gallery)
-        guard let importedID = vm.galleries.first(where: { $0.isImported })?.id else {
-            XCTFail("Imported gallery must exist"); return
-        }
-
-        vm.addComicFiles([url], to: importedID)
-
-        let updatedGallery = vm.galleries.first(where: { $0.id == importedID })
-        XCTAssertEqual(updatedGallery?.comics.count, 1,
-            "A tombstoned URL in the Imported gallery must still be re-addable")
-        XCTAssertEqual(updatedGallery?.comics.first?.standardizedFileURL, tombstoned,
-            "The stored URL must be the standardized form")
-    }
-
-    // MARK: - Normalize on write: addComicFiles stores canonical URL
+    // MARK: - Normalize on write: a gallery stores canonical URL
 
     /// Adding a non-standardized URL (e.g. /tmp which is a symlink to /private/tmp)
     /// must store the canonicalized form.
-    func testAddComicFilesStoresStandardizedURL() {
+    func testAddStoresStandardizedURL() {
         let vm = makeIsolatedVM()
         let gallery = Gallery(name: "Test")
         vm.galleries.append(gallery)
@@ -73,7 +39,7 @@ final class URLNormalizationTests: XCTestCase {
         let rawURL = URL(fileURLWithPath: "/tmp/issue1.cbz")
         let canonical = rawURL.standardizedFileURL
 
-        vm.addComicFiles([rawURL], to: galleryID)
+        vm.add([rawURL], to: galleryID)
 
         let stored = vm.galleries.first(where: { $0.id == galleryID })?.comics.first
         XCTAssertNotNil(stored, "Comic must be added")
@@ -167,7 +133,7 @@ final class URLNormalizationTests: XCTestCase {
 
     /// A tombstoned comic must stay gone after rescanGallery is called.
     /// This regression test ensures that rescan does not re-add deleted comics.
-    func testTombstonedComicStaysGoneAfterRescan() throws {
+    func testTombstonedComicStaysGoneAfterRescan() async throws {
         let suiteName = "URLNormalizationTests.tombstoneRescan.\(UUID().uuidString)"
         let vm = LibraryViewModel(userDefaults: UserDefaults(suiteName: suiteName)!)
         defer { UserDefaults().removePersistentDomain(forName: suiteName) }
@@ -186,7 +152,7 @@ final class URLNormalizationTests: XCTestCase {
             XCTFail("Gallery must exist"); return
         }
 
-        vm.addComicFiles([comicURL], to: galleryID)
+        vm.add([comicURL], to: galleryID)
         let beforeDelete = vm.galleries.first(where: { $0.id == galleryID })?.comics.count ?? 0
         XCTAssertEqual(beforeDelete, 1, "Gallery must contain 1 comic after adding")
 
@@ -201,7 +167,7 @@ final class URLNormalizationTests: XCTestCase {
         XCTAssertTrue(isTombstoned, "Comic must be in deletedComics after removal")
 
         // Rescan — the tombstoned comic must NOT reappear.
-        vm.rescanGallery(id: galleryID)
+        await vm.rescanGallery(id: galleryID)
         let afterRescan = vm.galleries.first(where: { $0.id == galleryID })?.comics.count ?? 0
         XCTAssertEqual(afterRescan, 0,
             "Tombstoned comic must not be re-added by rescanGallery")

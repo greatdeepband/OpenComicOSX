@@ -46,7 +46,9 @@ jobs:
         run: swift build -c release
 
       - name: Test
-        run: swift test --parallel
+        # Not --parallel: that gives every test its own process, and they would
+        # overwrite each other's entries in the one defaults file they share.
+        run: swift test
 
   bundle:
     name: Bundle & Verify (macOS 26)

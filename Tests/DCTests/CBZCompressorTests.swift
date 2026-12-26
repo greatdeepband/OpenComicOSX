@@ -1,333 +1,148 @@
-import XCTest
 import ImageIO
-import UniformTypeIdentifiers
+import XCTest
 import ZIPFoundation
 @testable import DC
 
+/// Compression replaces people's files, so most of this is about what must not happen.
 final class CBZCompressorTests: XCTestCase {
+    private var folder: URL!, bin: URL!
+    private var trash: ((URL) throws -> URL?)!
 
-    /// Synthesizes an in-memory JPEG of size (w, h), filled with a horizontal
-    /// gradient so the encoder produces a non-trivial bitstream (a flat fill
-    /// compresses to a degenerate few-byte stream and breaks size assertions).
-    private func makeJPEGData(width: Int, height: Int, quality: CGFloat = 0.95) -> Data {
-        makeJPEGData(width: width, height: height, colorSpace: CGColorSpaceCreateDeviceRGB(), quality: quality)
-    }
-
-    /// Synthesizes a JPEG tagged with the given color space, so we can assert
-    /// the profile survives recompression (the metadata-preservation fix).
-    private func makeJPEGData(width: Int, height: Int, colorSpace cs: CGColorSpace, quality: CGFloat = 0.95) -> Data {
-        let ctx = CGContext(
-            data: nil, width: width, height: height,
-            bitsPerComponent: 8, bytesPerRow: 0, space: cs,
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-        )!
-        for x in 0..<width {
-            let f = CGFloat(x) / CGFloat(width)
-            ctx.setFillColor(CGColor(red: f, green: 1 - f, blue: 0.5, alpha: 1))
-            ctx.fill(CGRect(x: x, y: 0, width: 1, height: height))
-        }
-        let image = ctx.makeImage()!
-        let out = NSMutableData()
-        let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
-        CGImageDestinationFinalize(dest)
-        return out as Data
-    }
-
-    /// Reads the embedded ICC profile name from JPEG bytes (e.g. "Display P3",
-    /// "sRGB IEC61966-2.1"). Returns nil if no profile is embedded.
-    private func profileName(of jpeg: Data) -> String? {
-        guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-        else { return nil }
-        return props[kCGImagePropertyProfileName] as? String
-    }
-
-    func test_recompressJPEG_preservesWideGamutProfile() throws {
-        // Both wide-gamut profiles the audit flagged: Display P3 and AdobeRGB.
-        for (space, expectedName) in [
-            (CGColorSpace(name: CGColorSpace.displayP3)!, "Display P3"),
-            (CGColorSpace(name: CGColorSpace.adobeRGB1998)!, "Adobe RGB (1998)")
-        ] {
-            let input = makeJPEGData(width: 3000, height: 4000, colorSpace: space, quality: 0.95)
-            XCTAssertEqual(profileName(of: input), expectedName, "Sanity: synthetic input must be \(expectedName)")
-
-            let result = CBZCompressor.recompressJPEG(
-                data: input,
-                maxDim: 2000,
-                jpegQuality: 0.85,
-                grayQuality: 0.80,
-                skipThreshold: 0.95
-            )
-            let output = try XCTUnwrap(result, "Expected a shrunk JPEG for \(expectedName)")
-            XCTAssertEqual(
-                profileName(of: output), expectedName,
-                "\(expectedName) profile must survive recompression (no silent sRGB shift)"
-            )
+    override func setUpWithError() throws {
+        folder = try TestImages.folder()
+        bin = try TestImages.folder()
+        trash = CBZCompressor.discard
+        let bin = bin!
+        CBZCompressor.discard = { url in
+            let place = bin.appendingPathComponent(url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: place)
+            return place
         }
     }
-
-    func test_recompressJPEG_largeImage_shrinks() throws {
-        let input = makeJPEGData(width: 3000, height: 4000, quality: 0.95)
-        let result = CBZCompressor.recompressJPEG(
-            data: input,
-            maxDim: 2000,
-            jpegQuality: 0.85,
-            grayQuality: 0.80,
-            skipThreshold: 0.95
-        )
-        XCTAssertNotNil(result, "Expected a shrunk JPEG")
-        XCTAssertLessThan(result!.count, input.count, "Output must be smaller than input")
+    override func tearDown() {
+        CBZCompressor.discard = trash
+        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.removeItem(at: bin)
     }
 
-    func test_recompressJPEG_smallImage_returnsNil() throws {
-        // A 200x200 image at q=0.85 is already small — won't shrink past
-        // the 0.95 threshold, so the function returns nil (skip rewrite).
-        let input = makeJPEGData(width: 200, height: 200, quality: 0.85)
-        let result = CBZCompressor.recompressJPEG(
-            data: input,
-            maxDim: 2000,
-            jpegQuality: 0.85,
-            grayQuality: 0.80,
-            skipThreshold: 0.95
-        )
-        XCTAssertNil(result, "Already-small input should be skipped")
+    private var url: URL { folder.appendingPathComponent("comic.cbz") }
+    private var files: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+
+    func testCompressing() throws {
+        let page = TestImages.data(TestImages.image(width: 1200, height: 1800), quality: 1), note = Data("<ComicInfo/>".utf8)
+        let png = TestImages.data(TestImages.image(width: 400, height: 600), type: "public.png")
+        try TestImages.zip([("01.jpg", page), ("02.png", png), ("sub/03.jpg", page), ("ComicInfo.xml", note)], to: url)
+        let then = Date(timeIntervalSince1970: 1_000_000_000)
+        try FileManager.default.setAttributes([.modificationDate: then, .creationDate: then], ofItemAtPath: url.path)
+        let original = try Data(contentsOf: url)
+
+        guard case .compressed(let before, let after) = try CBZCompressor.compress(url) else { return XCTFail("should have been worth it") }
+        XCTAssertEqual(before, original.count)
+        XCTAssertEqual(after, CBZCompressor.size(url))
+        XCTAssertLessThan(after, before * 7 / 10)
+
+        let archive = try XCTUnwrap(Archive.reading(url))
+        let suffix = PageEncoder.canWriteAVIF ? "avif" : "jpg"
+        XCTAssertEqual(archive.map(\.path), ["01.\(suffix)", "02.\(suffix)", "sub/03.\(suffix)", "ComicInfo.xml"], "same pages, same order")
+        XCTAssertEqual(try archive.extractEntryData(archive["ComicInfo.xml"]!, cap: 1000), note)
+        let small = try archive.extractEntryData(archive["01.\(suffix)"]!, cap: 1 << 26)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(small as CFData, nil))
+        XCTAssertEqual(CGImageSourceCreateImageAtIndex(source, 0, nil)?.width, 1200, "full resolution")
+
+        XCTAssertEqual(try Data(contentsOf: bin.appendingPathComponent("comic.cbz")), original, "the original is in the Trash, whole")
+        XCTAssertEqual(files, ["comic.cbz"])
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attributes[.modificationDate] as? Date)?.timeIntervalSince(then) ?? 9, 0, accuracy: 1)
+        XCTAssertEqual((attributes[.creationDate] as? Date)?.timeIntervalSince(then) ?? 9, 0, accuracy: 1)
     }
 
-    func test_recompressJPEG_invalidData_returnsNil() {
-        let result = CBZCompressor.recompressJPEG(
-            data: Data([0x00, 0x01, 0x02, 0x03]),
-            maxDim: 2000,
-            jpegQuality: 0.85,
-            grayQuality: 0.80,
-            skipThreshold: 0.95
-        )
-        XCTAssertNil(result, "Garbage input must produce nil, not crash")
+    func testCompactComicIsLeftAlone() throws {
+        let page = TestImages.data(TestImages.image(width: 800, height: 1200), type: PageEncoder.canWriteAVIF ? "public.avif" : "public.jpeg", quality: 0.3)
+        try TestImages.zip([("01.avif", page), ("02.avif", page)], to: url)
+        let original = try Data(contentsOf: url)
+        XCTAssertEqual(CBZCompressor.sample(url)?.isWorthwhile, false)
+        XCTAssertEqual(try CBZCompressor.compress(url), .alreadyCompact)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(files, ["comic.cbz"])
     }
 
-    // MARK: - compressCBZ integration test
-
-    /// Builds a CBZ at `url` containing two entries:
-    ///   - `001.jpg` — large JPEG that should recompress
-    ///   - `002.png` — opaque PNG that should pass through unchanged
-    private func makeSyntheticCBZ(at url: URL) throws -> (jpegSize: Int, pngSize: Int) {
-        let jpegData = makeJPEGData(width: 3000, height: 4000, quality: 0.95)
-        let pngData: Data = {
-            let cs = CGColorSpaceCreateDeviceRGB()
-            let ctx = CGContext(data: nil, width: 100, height: 100,
-                                bitsPerComponent: 8, bytesPerRow: 0, space: cs,
-                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-            ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 1.0, alpha: 1))
-            ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
-            let image = ctx.makeImage()!
-            let out = NSMutableData()
-            let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
-            CGImageDestinationAddImage(dest, image, nil)
-            CGImageDestinationFinalize(dest)
-            return out as Data
-        }()
-        let archive = try Archive(url: url, accessMode: .create)
-        try archive.addEntry(with: "001.jpg", type: .file, uncompressedSize: Int64(jpegData.count),
-                             compressionMethod: .deflate) { pos, size in
-            jpegData.subdata(in: Int(pos)..<Int(pos) + size)
-        }
-        try archive.addEntry(with: "002.png", type: .file, uncompressedSize: Int64(pngData.count),
-                             compressionMethod: .deflate) { pos, size in
-            pngData.subdata(in: Int(pos)..<Int(pos) + size)
-        }
-        return (jpegData.count, pngData.count)
+    /// Encrypted archives show no entries at all.
+    func testArchiveWithoutReadableEntriesIsLeftAlone() throws {
+        let empty = Data([0x50, 0x4B, 0x05, 0x06] + Array(repeating: UInt8(0), count: 18))
+        try empty.write(to: url)
+        XCTAssertThrowsError(try CBZCompressor.compress(url)) { XCTAssertEqual($0 as? CBZCompressor.Failure, .unreadable) }
+        XCTAssertEqual(try Data(contentsOf: url), empty)
+        XCTAssertEqual(files, ["comic.cbz"])
     }
 
-    func test_compressCBZ_shrinksJPEG_passesThroughPNG() throws {
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString + ".cbz")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        let original = try makeSyntheticCBZ(at: tmp)
-        let attrs = try FileManager.default.attributesOfItem(atPath: tmp.path)
-        let originalSize = (attrs[.size] as? Int) ?? 0
-
-        let result = try CBZCompressor.compressCBZ(
-            at: tmp,
-            maxDim: 2000,
-            jpegQuality: 0.85,
-            grayQuality: 0.80,
-            skipThreshold: 0.95
-        )
-
-        XCTAssertEqual(result.jpegsRewritten, 1)
-        XCTAssertEqual(result.pngsPassed, 1)
-        XCTAssertLessThan(result.outputBytes, result.inputBytes)
-        XCTAssertEqual(result.inputBytes, originalSize)
-
-        let after = try Archive(url: tmp, accessMode: .read)
-        guard let pngEntry = after["002.png"] else { return XCTFail("PNG entry missing") }
-        var roundtripped = Data()
-        _ = try after.extract(pngEntry) { roundtripped.append($0) }
-        XCTAssertEqual(roundtripped.count, original.pngSize, "PNG must pass through unchanged")
-
-        // The result URL must point at a real, readable archive (the fix that
-        // forwards replaceItemAt's resulting URL instead of discarding it).
-        XCTAssertTrue(FileManager.default.fileExists(atPath: result.url.path),
-                      "result.url must point at an existing file")
-        let resultAttrs = try FileManager.default.attributesOfItem(atPath: result.url.path)
-        XCTAssertEqual((resultAttrs[.size] as? Int), result.outputBytes,
-                       "result.url must be the compressed output of outputBytes")
+    func testDamagedPageStopsEverything() throws {
+        let page = TestImages.data(TestImages.image(width: 900, height: 1300), quality: 1)
+        try TestImages.zip([("01.jpg", page), ("02.jpg", page)], to: url)
+        var bytes = try Data(contentsOf: url)
+        bytes.replaceSubrange((bytes.count / 2 + 2000)..<(bytes.count / 2 + 2400), with: Data(count: 400))     // breaks the checksum
+        try bytes.write(to: url)
+        XCTAssertThrowsError(try CBZCompressor.compress(url))
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        XCTAssertEqual(files, ["comic.cbz"])
     }
 
-    /// An archive with no readable entries (e.g. an encrypted CBZ, whose
-    /// entries ZIPFoundation silently skips) must NOT be replaced — doing so
-    /// would destroy the user's comic. The compressor must throw and leave the
-    /// original byte-for-byte untouched.
-    func test_compressCBZ_emptyArchive_throwsAndPreservesOriginal() throws {
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString + ".cbz")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        // A valid, well-formed empty ZIP: just the 22-byte End-Of-Central-
-        // Directory record. Passes the `PK` magic-byte check, opens cleanly,
-        // and its iterator yields zero entries — the same shape a fully
-        // encrypted archive presents to ZIPFoundation.
-        let emptyZip = Data([0x50, 0x4B, 0x05, 0x06] + Array(repeating: UInt8(0), count: 18))
-        try emptyZip.write(to: tmp)
-
-        XCTAssertThrowsError(
-            try CBZCompressor.compressCBZ(
-                at: tmp, maxDim: 2000, jpegQuality: 0.85, grayQuality: 0.80, skipThreshold: 0.95
-            ),
-            "Compressing an archive with no readable entries must throw, not replace the original"
-        ) { error in
-            guard case CBZCompressionError.unreadableEntries(let dropped, let total) = error else {
-                return XCTFail("Expected .unreadableEntries, got \(error)")
-            }
-            XCTAssertEqual(total, 0)
-            XCTAssertEqual(dropped, 0)
-        }
-
-        // The original file must be exactly as it was — not shrunk, not replaced.
-        let after = try Data(contentsOf: tmp)
-        XCTAssertEqual(after, emptyZip, "Original must be left untouched on abort")
-        // And no orphaned tmp left behind.
-        let leftovers = try FileManager.default.contentsOfDirectory(
-            at: tmp.deletingLastPathComponent(), includingPropertiesForKeys: nil
-        ).filter { $0.lastPathComponent.hasPrefix(tmp.lastPathComponent + ".tmp.") }
-        XCTAssertTrue(leftovers.isEmpty, "Aborted compression must clean up its tmp archive")
+    func testNothingHappensWhenTheOriginalCannotBeKept() throws {
+        try TestImages.zip([("01.jpg", TestImages.data(TestImages.image(width: 900, height: 1300), quality: 1))], to: url)
+        let original = try Data(contentsOf: url)
+        CBZCompressor.discard = { _ in throw CocoaError(.fileWriteNoPermission) }
+        XCTAssertThrowsError(try CBZCompressor.compress(url)) { XCTAssertEqual($0 as? CBZCompressor.Failure, .noTrash) }
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(files, ["comic.cbz"])
     }
 
-    /// Verifies that a provider chunk overrun surfaces as a thrown
-    /// `CBZCompressionError.ioFailure` rather than crashing (precondition)
-    /// or silently truncating, and that no `.cbz.tmp.*` file is left behind.
-    func test_compressCBZ_overrunThrowsAndCleansUpTmp() throws {
-        // Build a valid CBZ with one small JPEG entry.
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString + ".cbz")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
-        // Create a tiny JPEG that will NOT be recompressed (small, so
-        // recompressJPEG returns nil → goes through the skippedThreshold path).
-        let tinyJPEG = makeJPEGData(width: 50, height: 50, quality: 0.85)
-        let archive = try Archive(url: tmp, accessMode: .create)
-        // Declare an uncompressedSize that is LARGER than the actual data so
-        // ZIPFoundation's provider will ask for more bytes than exist — triggering
-        // the overrun guard.
-        let inflatedSize = Int64(tinyJPEG.count + 512)
-        try archive.addEntry(with: "page.jpg", type: .file,
-                             uncompressedSize: inflatedSize,
-                             compressionMethod: .deflate) { pos, size in
-            // Provider lies: always return the real (shorter) data so the
-            // written archive is internally consistent, but the *uncompressedSize*
-            // header says more bytes exist than we'll ever provide.
-            let safeEnd = min(Int(pos) + size, tinyJPEG.count)
-            let safeStart = min(Int(pos), tinyJPEG.count)
-            return tinyJPEG.subdata(in: safeStart..<safeEnd)
-        }
-
-        // Extract the entry back out so we have the raw stored bytes with the
-        // inflated header. Build a fresh CBZ whose header says inflatedSize but
-        // whose stored data is only tinyJPEG.count bytes.
-        let inArc = try Archive(url: tmp, accessMode: .read)
-        guard let entry = inArc["page.jpg"] else { return XCTFail("entry missing") }
-        var stored = Data()
-        _ = try inArc.extract(entry) { stored.append($0) }
-
-        // Rebuild the CBZ with an honest stored payload but a lying header.
-        try FileManager.default.removeItem(at: tmp)
-        let arc2 = try Archive(url: tmp, accessMode: .create)
-        // stored is tinyJPEG.count bytes; claim inflatedSize in the header.
-        try arc2.addEntry(with: "page.jpg", type: .file,
-                          uncompressedSize: inflatedSize,
-                          compressionMethod: .none) { pos, size in
-            let safeEnd = min(Int(pos) + size, stored.count)
-            let safeStart = min(Int(pos), stored.count)
-            return stored.subdata(in: safeStart..<safeEnd)
-        }
-
-        // compressCBZ must throw (not crash) because the re-read data will be
-        // stored.count bytes but the entry header claims inflatedSize bytes.
-        // The provider guard catches: end > data.count.
-        // NOTE: ZIPFoundation may truncate on extract; if it does, the entry
-        // passes through, so we verify *either* it throws OR it succeeds without
-        // crashing (the guard must not crash with a precondition trap).
-        let dir = tmp.deletingLastPathComponent()
-        let stem = tmp.lastPathComponent
-        do {
-            _ = try CBZCompressor.compressCBZ(
-                at: tmp, maxDim: 2000, jpegQuality: 0.85, grayQuality: 0.80, skipThreshold: 0.95
-            )
-            // If ZIPFoundation silently truncated on extract, we get here — acceptable.
-        } catch {
-            // Must be a CBZCompressionError, not a crash or unexpected type.
-            if let cbzErr = error as? CBZCompressionError {
-                // Accept ioFailure (overrun) or unreadableEntries.
-                switch cbzErr {
-                case .ioFailure, .unreadableEntries: break
-                default: XCTFail("Unexpected CBZCompressionError: \(cbzErr)")
-                }
-            } else if error is CancellationError {
-                XCTFail("Unexpected CancellationError")
-            }
-            // else: a ZIPFoundation internal error is also acceptable — as long as
-            // there is no precondition trap and the tmp is cleaned up.
-        }
-
-        // No tmp file must survive a thrown write.
-        let leftovers = (try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: nil
-        ))?.filter { $0.lastPathComponent.hasPrefix(stem + ".tmp.") } ?? []
-        XCTAssertTrue(leftovers.isEmpty, "No .cbz.tmp.* must survive a thrown write; found: \(leftovers.map(\.lastPathComponent))")
+    func testARarCalledCBZIsRefused() throws {
+        try Data("Rar!\u{1A}\u{7}\u{0}".utf8).write(to: url)
+        XCTAssertThrowsError(try CBZCompressor.compress(url)) { XCTAssertEqual($0 as? CBZCompressor.Failure, .notZip) }
     }
 
-    // MARK: - providerSlice direct tests
+    func testStoppingLeavesTheOriginal() async throws {
+        let page = TestImages.data(TestImages.image(width: 1200, height: 1800), quality: 1)
+        try TestImages.zip((0..<40).map { ("\($0).jpg", page) }, to: url)
+        let original = try Data(contentsOf: url), url = url
+        let task = Task.detached { try CBZCompressor.compress(url) }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        if case .success = await task.result { throw XCTSkip("finished before it could be stopped") }
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(files, ["comic.cbz"])
+    }
 
-    func test_providerSlice_overrun_throwsIoFailure() throws {
-        XCTAssertThrowsError(
-            try CBZCompressor.providerSlice(Data([1, 2, 3]), pos: 0, size: 4),
-            "Requesting more bytes than the buffer holds must throw"
-        ) { error in
-            guard case CBZCompressionError.ioFailure = error else {
-                return XCTFail("Expected CBZCompressionError.ioFailure, got \(error)")
-            }
+    func testPageColours() throws {
+        for name in [CGColorSpace.displayP3, CGColorSpace.adobeRGB1998] {
+            let space = CGColorSpace(name: name)!
+            let page = try XCTUnwrap(PageEncoder.shrink(TestImages.data(TestImages.image(width: 900, height: 1300, space: space), quality: 1)))
+            let source = CGImageSourceCreateWithData(page.data as CFData, nil)!
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            XCTAssertEqual(image.colorSpace?.isWideGamutRGB, true, "\(name) must not be flattened to sRGB")
         }
     }
 
-    func test_providerSlice_happyPath_returnsCorrectSlice() throws {
-        let slice = try CBZCompressor.providerSlice(Data([1, 2, 3, 4]), pos: 1, size: 2)
-        XCTAssertEqual(slice, Data([2, 3]), "providerSlice(pos:1, size:2) must return bytes at indices 1..<3")
-    }
+    func testGarbageIsNotAPage() { XCTAssertNil(PageEncoder.shrink(Data([0, 1, 2, 3]))) }
 
-    func test_compressCBZ_sweepsOrphanedTmpFromCrashedRun() throws {
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString + ".cbz")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        _ = try makeSyntheticCBZ(at: tmp)
+    @MainActor
+    func testServiceReportsHonestly() async throws {
+        let big = folder.appendingPathComponent("big.cbz"), compact = folder.appendingPathComponent("compact.cbz"), broken = folder.appendingPathComponent("broken.cbz")
+        try TestImages.zip([("1.jpg", TestImages.data(TestImages.image(width: 1200, height: 1800), quality: 1))], to: big)
+        try TestImages.zip([("1.jpg", TestImages.data(TestImages.image(width: 300, height: 400), quality: 0.1))], to: compact)
+        try Data("PK".utf8).write(to: broken)
+        let estimate = await CompressionService.estimate([big])
+        XCTAssertTrue(estimate.saves)
+        let nothing = await CompressionService.estimate([compact])
+        XCTAssertFalse(nothing.saves)
 
-        // Simulate a tmp file left behind by a prior crashed run: same stem,
-        // a different (dead) PID suffix. Current cleanup only removes the
-        // live PID's tmp, so this orphan would otherwise linger forever.
-        let orphan = tmp.deletingPathExtension().appendingPathExtension("cbz.tmp.999999")
-        try Data("stale".utf8).write(to: orphan)
-        defer { try? FileManager.default.removeItem(at: orphan) }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path), "Sanity: orphan planted")
-
-        _ = try CBZCompressor.compressCBZ(
-            at: tmp, maxDim: 2000, jpegQuality: 0.85, grayQuality: 0.80, skipThreshold: 0.95
-        )
-
-        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path),
-                       "Orphaned .cbz.tmp.<oldpid> from a crashed run must be swept")
+        let service = CompressionService()
+        var changed: [URL] = []
+        let summary = await withCheckedContinuation { c in service.run([big, compact, broken], changed: { changed.append($0) }, finished: { c.resume(returning: $0) }) }
+        XCTAssertEqual(summary.compressed, 1)
+        XCTAssertEqual(summary.compact, 1)
+        XCTAssertEqual(summary.failures.count, 1)
+        XCTAssertEqual(changed, [big])
+        XCTAssertEqual(Double(estimate.after), Double(summary.after), accuracy: Double(summary.before) * 0.1)
+        XCTAssertNil(service.progress)
     }
 }

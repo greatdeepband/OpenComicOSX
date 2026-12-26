@@ -37,44 +37,78 @@ final class PageSourceTests: XCTestCase {
         return try Data(contentsOf: url)
     }
 
-    /// naturalSize reads only the image header from the ZIP entry, aborting the
-    /// extraction early once enough bytes are buffered. This test guards that
-    /// early-abort path (the sentinel error that stops the read) still yields
-    /// the correct dimensions — not the 1×1 failure placeholder.
-    func test_zipDataNaturalSize_readsDimensionsFromHeader() throws {
-        let jpeg = makeJPEGData(width: 1200, height: 1600)
-        let cbz = try makeCBZData(entry: "001.jpg", image: jpeg)
-
-        let size = PageSource.zipData(cbz, "001.jpg").naturalSize
-
-        XCTAssertEqual(size.width, 1200, "width must come from the JPEG header, not the 1×1 placeholder")
-        XCTAssertEqual(size.height, 1600, "height must come from the JPEG header, not the 1×1 placeholder")
+    private func zip(_ cbz: Data) throws -> ZipPages {
+        let archive = try Archive(data: cbz, accessMode: .read)
+        return ZipPages(data: cbz, entries: Array(archive))
     }
 
-    func test_zipDataNaturalSize_missingEntry_returnsPlaceholder() throws {
-        let jpeg = makeJPEGData(width: 1200, height: 1600)
-        let cbz = try makeCBZData(entry: "001.jpg", image: jpeg)
-
-        let size = PageSource.zipData(cbz, "does-not-exist.jpg").naturalSize
-
-        XCTAssertEqual(size, CGSize(width: 1, height: 1), "missing entry falls back to 1×1")
+    /// The size comes from the first bytes of the entry, without unpacking all of it.
+    func testZipPageSizeIsReadFromTheHeader() throws {
+        let pages = try zip(makeCBZData(entry: "001.jpg", image: makeJPEGData(width: 1200, height: 1600)))
+        XCTAssertEqual(PageSource.zip(pages, 0).readSize(), CGSize(width: 1200, height: 1600))
     }
 
-    func test_zipDataDecode_missingEntry_returnsNil() throws {
-        let jpeg = makeJPEGData(width: 1200, height: 1600)
-        let cbz = try makeCBZData(entry: "001.jpg", image: jpeg)
-
-        let image = PageSource.zipData(cbz, "does-not-exist.jpg").decode()
-
-        XCTAssertNil(image, "decode of a missing entry must return nil")
+    func testUnreadablePageGetsAPageShapedPlaceholder() throws {
+        let pages = try zip(makeCBZData(entry: "001.jpg", image: Data("not an image".utf8)))
+        let size = PageSource.zip(pages, 0).readSize()
+        XCTAssertGreaterThan(size.height, size.width)
+        XCTAssertGreaterThan(size.width, 100)
     }
 
-    func test_zipDataDecode_presentEntry_decodes() throws {
-        let jpeg = makeJPEGData(width: 1200, height: 1600)
-        let cbz = try makeCBZData(entry: "001.jpg", image: jpeg)
+    func testZipPageDecodes() async throws {
+        let pages = try zip(makeCBZData(entry: "001.jpg", image: makeJPEGData(width: 300, height: 400)))
+        let image = await PageDecoder.image(.zip(pages, 0), natural: CGSize(width: 300, height: 400))
+        XCTAssertEqual(image?.width, 300)
+    }
 
-        let image = PageSource.zipData(cbz, "001.jpg").decode()
+    /// Pages are read from several threads at once while reading.
+    func testZipPagesCanBeReadConcurrently() throws {
+        let jpeg = makeJPEGData(width: 300, height: 400)
+        let pages = try zip(makeCBZData(entry: "001.jpg", image: jpeg))
+        let lock = NSLock()
+        var good = 0
+        DispatchQueue.concurrentPerform(iterations: 64) { _ in
+            if (try? pages.read(0)) == jpeg { lock.lock(); good += 1; lock.unlock() }
+        }
+        XCTAssertEqual(good, 64)
+    }
+}
 
-        XCTAssertNotNil(image, "decode of a present entry must succeed")
+/// Which page is decoded next, and when to stop.
+final class PageLoadingTests: XCTestCase {
+    private func next(_ wanted: [Int], held: Set<Int> = [], loading: Set<Int> = [], failed: Set<Int> = [], budget: Int = 100) -> Int? {
+        PageTextures.next(of: wanted, held: held, loading: loading, failed: failed, budget: budget, bytes: { _ in 30 })
+    }
+
+    func testMostUrgentFirst() {
+        XCTAssertEqual(next([5, 6, 4]), 5)
+        XCTAssertEqual(next([5, 6, 4], held: [5], loading: [6]), 4)
+        XCTAssertEqual(next([5, 6, 4], held: [6], failed: [5]), 4)
+        XCTAssertNil(next([5, 6], held: [5, 6]))
+    }
+
+    func testStopsWhenMemoryIsFull() {
+        XCTAssertNil(next([1, 2, 3, 4], held: [1, 2, 3]), "a fourth page would push itself out again")
+        XCTAssertEqual(next([1, 2, 3, 4], held: [1, 2, 9]), 3, "pages nobody wants make room")
+    }
+
+    func testPagesOnScreenLoadHoweverBigTheyAre() {
+        XCTAssertEqual(next([1, 2, 3], budget: 10), 1)
+        XCTAssertEqual(next([1, 2, 3], held: [1], budget: 10), 2)
+        XCTAssertNil(next([1, 2, 3], held: [1, 2], budget: 10))
+    }
+
+    /// Whatever the sizes, loading comes to rest.
+    func testLoadingSettles() {
+        for budget in stride(from: 10, to: 400, by: 7) {
+            let wanted = Array(0..<12), bytes = { (i: Int) in 20 + i * 7 % 31 }
+            var held: Set<Int> = [], decodes = 0
+            while let page = PageTextures.next(of: wanted, held: held, loading: [], failed: [], budget: budget, bytes: bytes) {
+                decodes += 1
+                held.insert(page)
+                XCTAssertLessThanOrEqual(decodes, 12)
+                if decodes > 12 { return }
+            }
+        }
     }
 }

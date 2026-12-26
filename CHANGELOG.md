@@ -1,4 +1,38 @@
-# DC Reader — Changelog
+# Open Comic — Changelog
+
+## v1.0 — 2026-12-26 — a new reader, a new library, stickers
+
+### New
+
+- **Stickers.** Press X and click a character to cut it out of the page. Copy, save, share or drag it, or keep it in the new Stickers collection.
+- **Panel by panel.** Press G to step through a page one panel at a time. Double-click zooms to a panel.
+- **Home** with the comic in progress, the next issue of each series, and recent additions.
+- **Group by series**, a quick look with Space, jump to a title by typing, and undo for every change to a gallery.
+- An "Up Next" card at the end of a comic, an overview of all pages, and whitening for yellowed scans.
+
+### Better
+
+- The reader is written from scratch. Pages are resampled for the screen, so small lettering is sharp. Comics open faster, and page memory is limited however large the scans are.
+- Covers keep their true proportions, and the library stays quick with thousands of comics.
+- Compression keeps the full resolution, tells you the saving first, checks the new file, and moves the original to the Trash. Pages are now saved as AVIF, which some other comic apps can't open.
+- In the two-page layouts the cover stands alone, so facing pages match the printed book.
+
+### Changed
+
+- In the scrolling layouts, pinching zooms the page and no longer resizes the window.
+- ↑ and ↓ scroll or turn the page. Zoom with + and −.
+- A comic counts as finished on its last two pages.
+- Select several comics with ⌘-click or ⇧-click. The Select button and sorting by format are gone.
+- Covers are made again the first time you open this version, which takes a minute or so in a large library.
+
+### Fixed
+
+- Comics whose file extension is wrong, such as RAR archives named .cbz, open.
+- Comics packed without read permission open.
+- PDF pages that are stored turned or cropped are shown upright and whole.
+- A comic that won't open says why, also while another one is open.
+
+---
 
 ## v0.17.1 — 2026-06-21 — reader immersion polish
 

@@ -80,6 +80,32 @@ final class ComicLoaderTests: XCTestCase {
         XCTAssertEqual(comic.pages.count, 3, "All three image entries must become pages")
     }
 
+    // MARK: - Folders and pages packed without permission to read them
+
+    func test_archiveWithClosedFolders_opensAndCanBeOpenedAgain() async throws {
+        let fm = FileManager.default, folder = try TestImages.folder(), url = tmpURL("cbt")
+        let pages = folder.appendingPathComponent("pages")
+        defer { try? fm.removeItem(at: folder); try? fm.removeItem(at: url) }
+        try fm.createDirectory(at: pages, withIntermediateDirectories: true)
+        for n in 1...2 { try makeJPEGData(width: 64, height: 96).write(to: pages.appendingPathComponent("\(n).jpg")) }
+        // An mtree list packs the files under permissions they don't have here.
+        let list = "#mtree\npages type=dir mode=0644 content=\(pages.path)\n"
+            + (1...2).map { "pages/\($0).jpg type=file mode=0000 content=\(pages.path)/\($0).jpg\n" }.joined()
+        let listFile = folder.appendingPathComponent("list")
+        try Data(list.utf8).write(to: listFile)
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["--format", "ustar", "-cf", url.path, "@" + listFile.path]
+        try tar.run(); tar.waitUntilExit()
+        XCTAssertEqual(tar.terminationStatus, 0)
+
+        for _ in 1...2 {
+            let comic = try await ComicLoader.load(url: url)
+            XCTAssertEqual(comic.pages.count, 2)
+            XCTAssertEqual(comic.pages.first?.naturalSize, CGSize(width: 64, height: 96))
+        }
+    }
+
     // MARK: - (b) Entry count over the cap → throws
 
     func test_loadCBZ_entryCountOverCap_throws() async throws {
@@ -200,16 +226,13 @@ final class ComicLoaderTests: XCTestCase {
     // The historical risk: a member name beginning with "-" (or one that looks
     // like a tool option such as `--use-compress-program=…`) being parsed as an
     // OPTION by the extractor and executing an arbitrary program. The structural
-    // guard lives at the cover paths: tar uses the `--` end-of-options separator
-    // (so any leading-dash member is treated as an operand, never a flag), and
-    // unar — which has no `--` — falls back to a full extraction that passes NO
-    // member operand at all. Either way the dash name cannot be misread as a
-    // flag. Note also that ALL arguments are passed via `Process.arguments`
+    // guard lives in ArchiveTool: tar gets the `--` end-of-options separator, and
+    // unar is given entry numbers, never names. Note also that ALL arguments are passed via `Process.arguments`
     // (argv), never through `sh -c`, so shell metacharacters (`;`, `$()`, spaces)
     // are inert — there is no shell to interpret them. This test asserts a CBT
     // whose only image has a leading-dash name loads its cover without crashing.
 
-    func test_loadCoverCBT_leadingDashEntryName_loadsViaGuardedFallback_noCrash() async throws {
+    func test_coverOfCBT_leadingDashEntryName() throws {
         try XCTSkipUnless(tarAvailable, "system tar required")
         let url = tmpURL("cbt")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -226,11 +249,7 @@ final class ComicLoaderTests: XCTestCase {
         let tarResult = runTar(["-cf", url.path, "-C", stage.path, "--", dashName])
         try XCTSkipUnless(tarResult == 0, "could not build leading-dash tar fixture")
 
-        // loadCover must not crash; the leading-dash member is handled by the
-        // `--` separator (tar) / full-extraction fallback (unar). A non-nil
-        // cover proves the guarded fallback actually produced the image.
-        let cover = await ComicLoader.loadCover(url: url)
-        XCTAssertNotNil(cover, "Leading-dash cover must load via the guarded fallback, not crash or fail")
+        XCTAssertNotNil(CoverLoader.cover(of: url), "A leading dash must be read as a file name, not as an option")
     }
 
     // MARK: - (f) Extraction failure leaves NO cacheDir

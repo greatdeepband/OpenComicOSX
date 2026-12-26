@@ -53,6 +53,45 @@ final class PDFKitGateTests: XCTestCase {
         return doc
     }
 
+    // MARK: - Turned and cropped pages
+
+    /// A page 200 × 300 whose visible part is the 160 × 100 at (20, 180), red on
+    /// its left half and blue on its right, stored turned by 90°.
+    func test_turnedAndCroppedPage_isShownUprightAndWhole() async throws {
+        let doc = makePDFDocument(pageCount: 1)
+        let box = CGRect(x: 20, y: 180, width: 160, height: 100), data = NSMutableData()
+        var media = CGRect(x: 0, y: 0, width: 200, height: 300)
+        let ctx = CGContext(consumer: CGDataConsumer(data: data as CFMutableData)!, mediaBox: &media, nil)!
+        ctx.beginPage(mediaBox: &media)
+        ctx.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1)); ctx.fill(media)
+        ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1)); ctx.fill(CGRect(x: 20, y: 180, width: 80, height: 100))
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1)); ctx.fill(CGRect(x: 100, y: 180, width: 80, height: 100))
+        ctx.endPage(); ctx.closePDF()
+        let page = try XCTUnwrap(PDFDocument(data: data as Data)?.page(at: 0))
+        page.setBounds(box, for: .cropBox)
+        page.rotation = 90
+        doc.insert(page, at: 0)
+
+        let size = await PDFKitGate.shared.naturalSize(doc, index: 0)
+        XCTAssertEqual(size, CGSize(width: 200, height: 320))
+        let rendered = await PDFKitGate.shared.renderPage(doc, index: 0, pixelSize: size)
+        let buffer = try XCTUnwrap(rendered)
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let bytes = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self), row = CVPixelBufferGetBytesPerRow(buffer)
+        func pixel(_ x: Int, _ y: Int) -> String {
+            let p = bytes + y * row + x * 4
+            return p[2] > 150 && p[0] < 100 ? "red" : p[0] > 150 && p[2] < 100 ? "blue" : "other \(p[2]) \(p[1]) \(p[0])"
+        }
+        // Turned clockwise, the left half ends up on top.
+        for x in [5, 100, 194] {
+            for y in [5, 150] { XCTAssertEqual(pixel(x, y), "red", "\(x) \(y)") }
+            for y in [170, 314] { XCTAssertEqual(pixel(x, y), "blue", "\(x) \(y)") }
+        }
+        let small = await PDFKitGate.shared.thumbnail(doc, pageIndex: 0, pixels: 160)
+        XCTAssertEqual(Double(small!.width) / Double(small!.height), 200.0 / 320, accuracy: 0.02)
+    }
+
     // MARK: - Fixture sanity
 
     func test_fixture_buildsMultiPagePDF() {

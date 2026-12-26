@@ -39,6 +39,12 @@ final class ReadingStatusTests: XCTestCase {
         XCTAssertEqual(effectiveStatus(override: nil, page: 49, total: 51), .finished)
     }
 
+    func testLastSpreadIsFinished() {
+        XCTAssertEqual(effectiveStatus(override: nil, page: 23, total: 25), .finished)
+        XCTAssertNotEqual(effectiveStatus(override: nil, page: 22, total: 25), .finished)
+        XCTAssertNotEqual(effectiveStatus(override: nil, page: 1, total: 3), .finished)
+    }
+
     func testBelowThresholdIsInProgress() {
         // f = 0.97 → inProgress
         // total=101 → total-1=100, page=97 → f=0.97

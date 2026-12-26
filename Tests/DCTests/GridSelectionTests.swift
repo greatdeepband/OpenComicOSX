@@ -1,177 +1,85 @@
 import XCTest
 @testable import DC
 
-// MARK: - GridSelectionTests
-
-/// Tests for the pure `selectionAfterClick` function defined in GridSelection.swift.
-///
-/// Ordered URL list used throughout: [a, b, c, d, e]
 final class GridSelectionTests: XCTestCase {
+    private let all = "abcdef".map { URL(fileURLWithPath: "/comics/\($0).cbz") }
+    private func set(_ range: ClosedRange<Int>) -> Set<URL> { Set(all[range]) }
 
-    // Five stable test URLs.
-    let a = URL(string: "file:///comics/a.cbz")!
-    let b = URL(string: "file:///comics/b.cbz")!
-    let c = URL(string: "file:///comics/c.cbz")!
-    let d = URL(string: "file:///comics/d.cbz")!
-    let e = URL(string: "file:///comics/e.cbz")!
-
-    var ordered: [URL]!
-
-    override func setUp() {
-        super.setUp()
-        ordered = [a, b, c, d, e]
+    func testClickSelectsOne() {
+        var s = GridSelection()
+        s.click(all[1], in: all)
+        s.click(all[3], in: all)
+        XCTAssertEqual(s.selected, [all[3]])
+        XCTAssertEqual(s.focus, all[3])
     }
 
-    // MARK: - Plain click (no modifiers)
-
-    func testPlainClickReplaces() {
-        // Plain click on c from empty selection → {c}, anchor = c
-        let (sel, anchor) = selectionAfterClick(
-            current: [],
-            anchor: nil,
-            clicked: c,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: false, shift: false, selectMode: false)
-        )
-        XCTAssertEqual(sel, [c])
-        XCTAssertEqual(anchor, c)
+    func testCommandClickAddsAndRemoves() {
+        var s = GridSelection()
+        s.click(all[1], in: all)
+        s.click(all[3], in: all, command: true)
+        XCTAssertEqual(s.selected, [all[1], all[3]])
+        s.click(all[1], in: all, command: true)
+        XCTAssertEqual(s.selected, [all[3]])
     }
 
-    func testPlainClickReplacesExistingSelection() {
-        // Plain click on c while {a, b} is selected → {c}, anchor = c
-        let (sel, anchor) = selectionAfterClick(
-            current: [a, b],
-            anchor: a,
-            clicked: c,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: false, shift: false, selectMode: false)
-        )
-        XCTAssertEqual(sel, [c])
-        XCTAssertEqual(anchor, c)
+    func testShiftClickMeasuresFromTheSamePlaceEveryTime() {
+        var s = GridSelection()
+        s.click(all[2], in: all)
+        s.click(all[5], in: all, shift: true)
+        XCTAssertEqual(s.selected, set(2...5))
+        s.click(all[0], in: all, shift: true)
+        XCTAssertEqual(s.selected, set(0...2))
     }
 
-    // MARK: - ⌘ click (command toggle)
-
-    func testCommandClickAdds() {
-        // {c} + ⌘-click b → {b, c}
-        let (sel, anchor) = selectionAfterClick(
-            current: [c],
-            anchor: c,
-            clicked: b,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: true, shift: false, selectMode: false)
-        )
-        XCTAssertEqual(sel, [b, c])
-        XCTAssertEqual(anchor, b)
+    func testCommandShiftClickKeepsTheRest() {
+        var s = GridSelection()
+        s.click(all[0], in: all)
+        s.click(all[3], in: all, command: true)
+        s.click(all[5], in: all, command: true, shift: true)
+        XCTAssertEqual(s.selected, set(3...5).union([all[0]]))
     }
 
-    func testCommandClickRemoves() {
-        // {b, c} + ⌘-click c → {b}
-        let (sel, anchor) = selectionAfterClick(
-            current: [b, c],
-            anchor: b,
-            clicked: c,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: true, shift: false, selectMode: false)
-        )
-        XCTAssertEqual(sel, [b])
-        XCTAssertEqual(anchor, c)
+    func testShiftArrowsGrowAndShrink() {
+        var s = GridSelection()
+        s.click(all[2], in: all)
+        s.move(to: all[3], in: all, extend: true)
+        s.move(to: all[4], in: all, extend: true)
+        XCTAssertEqual(s.selected, set(2...4))
+        s.move(to: all[3], in: all, extend: true)
+        XCTAssertEqual(s.selected, set(2...3))
+        s.move(to: all[4], in: all, extend: false)
+        XCTAssertEqual(s.selected, [all[4]])
     }
 
-    // MARK: - Shift-click range
+    func testWhatIsNoLongerShownIsLetGo() {
+        var s = GridSelection()
+        s.click(all[1], in: all)
+        s.click(all[4], in: all, shift: true)
+        s.keep { $0 != all[4] && $0 != all[1] }
+        XCTAssertEqual(s.selected, set(2...3))
+        XCTAssertNil(s.focus)
+        XCTAssertNil(s.anchor)
+    }
+}
 
-    func testShiftRangeForwardFromAnchor() {
-        // Anchor = a, shift-click d → {a, b, c, d}
-        let (sel, anchor) = selectionAfterClick(
-            current: [a],
-            anchor: a,
-            clicked: d,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: false, shift: true, selectMode: false)
-        )
-        XCTAssertEqual(sel, [a, b, c, d])
-        XCTAssertEqual(anchor, d)
+final class TypeSelectTests: XCTestCase {
+    private let comics = ["Batman #001 (1940)", "Batman #394 (1986)", "Batman #404 (1987)", "Detective Comics #027 (1939)", "Detective Comics #394 (1969)", "Lobo #1"]
+        .map { ComicRecord(url: URL(fileURLWithPath: "/comics/\($0).cbz")) }
+
+    func testNumberStaysInTheSeriesBeingLookedAt() {
+        XCTAssertEqual(TypeSelect.match("394", in: comics, from: comics[3])?.name, "Detective Comics #394 (1969)")
+        XCTAssertEqual(TypeSelect.match("394", in: comics, from: comics[0])?.name, "Batman #394 (1986)")
+        XCTAssertEqual(TypeSelect.match("27", in: comics, from: comics[0])?.name, "Detective Comics #027 (1939)")
     }
 
-    func testShiftRangeReverseFromAnchor() {
-        // Anchor = d, shift-click a → same set {a, b, c, d}
-        let (sel, anchor) = selectionAfterClick(
-            current: [d],
-            anchor: d,
-            clicked: a,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: false, shift: true, selectMode: false)
-        )
-        XCTAssertEqual(sel, [a, b, c, d])
-        XCTAssertEqual(anchor, a)
+    func testSeries() {
+        XCTAssertEqual(TypeSelect.match("det", in: comics, from: nil)?.name, "Detective Comics #027 (1939)")
+        XCTAssertEqual(TypeSelect.match("LO", in: comics, from: nil)?.name, "Lobo #1")
+        XCTAssertNil(TypeSelect.match("xyz", in: comics, from: nil))
     }
 
-    func testShiftClickWithNilAnchorActsAsPlainClick() {
-        // Shift with nil anchor → plain click behaviour (anchor has no home)
-        let (sel, anchor) = selectionAfterClick(
-            current: [a, b],
-            anchor: nil,
-            clicked: c,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: false, shift: true, selectMode: false)
-        )
-        XCTAssertEqual(sel, [c])
-        XCTAssertEqual(anchor, c)
-    }
-
-    func testShiftClickGrowOnly_doesNotShrink() {
-        // Grow-only: current = {a,b,c,d,e}, anchor = a, shift-click c
-        // Range {a..c} unioned into {a..e} → still {a..e} (not shrunk to {a,b,c})
-        let allFive: Set<URL> = [a, b, c, d, e]
-        let (sel, _) = selectionAfterClick(
-            current: allFive,
-            anchor: a,
-            clicked: c,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: false, shift: true, selectMode: false)
-        )
-        // Must still contain d and e — grow-only, never shrinks
-        XCTAssertTrue(sel.isSuperset(of: allFive),
-            "Shift-click into an existing selection must not shrink it (grow-only semantics)")
-    }
-
-    // MARK: - selectMode (plain click toggles rather than replaces)
-
-    func testSelectModePlainClickAdds() {
-        // {a, b} plain-click c with selectMode → {a, b, c}
-        let (sel, anchor) = selectionAfterClick(
-            current: [a, b],
-            anchor: b,
-            clicked: c,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: false, shift: false, selectMode: true)
-        )
-        XCTAssertEqual(sel, [a, b, c])
-        XCTAssertEqual(anchor, c)
-    }
-
-    func testSelectModePlainClickRemoves() {
-        // {a, b, c} plain-click b with selectMode → {a, c}
-        let (sel, anchor) = selectionAfterClick(
-            current: [a, b, c],
-            anchor: c,
-            clicked: b,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: false, shift: false, selectMode: true)
-        )
-        XCTAssertEqual(sel, [a, c])
-        XCTAssertEqual(anchor, b)
-    }
-
-    func testSelectModeAndCommandBothToggle() {
-        // selectMode + command → still toggle (command bit redundant but must not break)
-        let (sel, _) = selectionAfterClick(
-            current: [a],
-            anchor: a,
-            clicked: a,
-            ordered: ordered,
-            modifiers: ClickModifiers(command: true, shift: false, selectMode: true)
-        )
-        XCTAssertEqual(sel, [])
+    func testSeriesAndNumber() {
+        XCTAssertEqual(TypeSelect.match("batman 404", in: comics, from: nil)?.name, "Batman #404 (1987)")
+        XCTAssertEqual(TypeSelect.match("detective comics #394", in: comics, from: nil)?.name, "Detective Comics #394 (1969)")
     }
 }

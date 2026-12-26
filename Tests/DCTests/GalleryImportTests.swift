@@ -203,7 +203,7 @@ final class GalleryImportTests: XCTestCase {
 
     /// rescanGallery must pick up files added to a source folder after the gallery
     /// was created, without duplicating the file that was already present.
-    func testRescanGalleryPicksUpNewFiles() throws {
+    func testRescanGalleryPicksUpNewFiles() async throws {
         // Create an isolated temp directory that we own.
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
@@ -216,10 +216,8 @@ final class GalleryImportTests: XCTestCase {
 
         // Build a VM and a gallery over the temp dir — mirrors createGallery.
         let vm = makeIsolatedVM()
-        vm.createGallery(name: "Test Gallery", folders: [tempDir])
-        guard let galleryID = vm.galleries.first?.id else {
-            XCTFail("createGallery must produce at least one gallery"); return
-        }
+        let galleryID = vm.createGallery(name: "Test Gallery", folders: [tempDir])
+        await vm.rescanGallery(id: galleryID)
 
         // Confirm the initial state: exactly one comic (issue-1.cbz).
         XCTAssertEqual(vm.galleries.first?.comics.count, 1,
@@ -230,7 +228,7 @@ final class GalleryImportTests: XCTestCase {
         try Data("dummy2".utf8).write(to: file2)
 
         // Rescan — must pick up issue-2 only.
-        vm.rescanGallery(id: galleryID)
+        await vm.rescanGallery(id: galleryID)
 
         guard let gallery = vm.galleries.first(where: { $0.id == galleryID }) else {
             XCTFail("Gallery must still exist after rescan"); return
@@ -250,7 +248,7 @@ final class GalleryImportTests: XCTestCase {
     }
 
     /// rescanGallery on a gallery with no source folders must be a no-op.
-    func testRescanGalleryNoOpWhenNoSourceFolders() {
+    func testRescanGalleryNoOpWhenNoSourceFolders() async {
         let vm = makeIsolatedVM()
         // importComics creates the Imported gallery (no sourceFolders).
         vm.importComics([URL(fileURLWithPath: "/tmp/a.cbz")])
@@ -258,7 +256,7 @@ final class GalleryImportTests: XCTestCase {
             XCTFail("Imported gallery must exist"); return
         }
         let countBefore = vm.galleries.first(where: { $0.id == importedID })?.comics.count ?? 0
-        vm.rescanGallery(id: importedID)
+        await vm.rescanGallery(id: importedID)
         let countAfter = vm.galleries.first(where: { $0.id == importedID })?.comics.count ?? 0
         XCTAssertEqual(countBefore, countAfter,
             "rescanGallery on a sourceFolders-less gallery must not change comics")

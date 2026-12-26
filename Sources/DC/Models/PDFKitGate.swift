@@ -3,58 +3,23 @@ import CoreGraphics
 import CoreVideo
 import PDFKit
 
-/// Process-wide serialization gate for **all** PDFKit access.
+/// All PDFKit work goes through here, one job at a time.
 ///
-/// PDFKit (`PDFDocument` / `PDFPage`) is not thread-safe — neither across a
-/// single document nor reliably across distinct documents that share PDFKit's
-/// internal global state. The reader previously touched it from three
-/// concurrent contexts: the full-res page decode (`MetalPageManager.decodePDFPage`),
-/// the parallel thumbnail pre-scan (`MetalPageManager.preScanThumbnails`'
-/// `withTaskGroup`), and cover loads (`ComicLoader.loadCoverPDF`). Those calls
-/// could overlap and corrupt PDFKit state or crash.
-///
-/// `PDFKitGate` is an `actor`, so every method body runs on the actor's
-/// serial executor: only one PDFKit operation is ever in flight at a time,
-/// process-wide. The PDF thumbnail pre-scan therefore becomes effectively
-/// serial — that is the intended, accepted trade-off for correctness.
-///
-/// **LEAF-ONLY invariant:** this actor must NEVER call back into
-/// `MetalPageManager` (or any other actor that might `await` the gate),
-/// otherwise a re-entrant deadlock becomes possible. It owns only pure
-/// PDFKit + CoreGraphics work over its inputs.
+/// PDFKit isn't thread-safe, not even across two documents, and pages, previews
+/// and covers are drawn in parallel. This actor must never wait for anything
+/// that could itself be waiting for the gate.
 actor PDFKitGate {
     static let shared = PDFKitGate()
 
     private init() {}
 
-    /// Renders a single PDF page into a fresh BGRA `CVPixelBuffer`.
-    ///
-    /// Body moved verbatim from `MetalPageManager.decodePDFPage` so the
-    /// `page.draw(with:.mediaBox, to:)` call happens inside the actor. The
-    /// pixel format (`kCVPixelFormatType_32BGRA`), the premultipliedFirst /
-    /// byteOrder32Little `CGContext`, the white opaque background, and the
-    /// 2× Retina scale capped to `ReaderConstants.maxTextureDimension` all
-    /// match the original.
-    ///
-    /// `pixelSize` is the caller's requested buffer size (the full-res decode
-    /// passes the same 2×, capped size it used to compute inline). It is
-    /// re-clamped here defensively so an oversized request can never produce a
-    /// buffer/texture above the Metal limit.
+    /// The page filling `pixelSize`, on white, limited to what the GPU takes.
     func renderPage(_ doc: PDFDocument, index: Int, pixelSize: CGSize) -> CVPixelBuffer? {
         guard let page = doc.page(at: index) else { return nil }
-        let mediaBox = page.bounds(for: .mediaBox)
-
-        // Clamp the requested size to the Metal texture limit so an unusually
-        // large request can't produce an oversized buffer/texture (which
-        // SIGABRTs in makeTexture).
-        let capped = Self.cappedSize(width: Int(pixelSize.width.rounded()),
-                                     height: Int(pixelSize.height.rounded()),
-                                     maxDimension: Int(ReaderConstants.maxTextureDimension))
-        let width = max(1, capped.width)
-        let height = max(1, capped.height)
-        // Effective scale after clamping — keeps the page drawn to fill the
-        // (possibly reduced) buffer instead of being cropped.
-        let scale = CGFloat(width) / max(mediaBox.width, 1)
+        let (width, height) = Self.cappedSize(width: Int(pixelSize.width.rounded()), height: Int(pixelSize.height.rounded()),
+                                              maxDimension: Int(ReaderConstants.maxTextureDimension))
+        let shown = Self.shownSize(page)
+        let scale = CGFloat(width) / max(shown.width, 1)
 
         guard let buffer = Self.makePixelBuffer(width: width, height: height) else { return nil }
 
@@ -66,7 +31,7 @@ actor PDFKitGate {
             width: width, height: height,
             bitsPerComponent: 8,
             bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: PageDecoder.sRGB,
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                 | CGBitmapInfo.byteOrder32Little.rawValue
         ) else { return nil }
@@ -76,35 +41,30 @@ actor PDFKitGate {
         ctx.setFillColor(CGColor(gray: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         ctx.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: ctx)
+        page.draw(with: .cropBox, to: ctx)
         return buffer
     }
 
-    /// Renders a low-resolution thumbnail for a PDF page.
-    ///
-    /// Mirrors `MetalPageManager.decodeThumbFromPDF`: bound the longer edge to
-    /// `ReaderConstants.thumbMaxPixel`, draw via `PDFPage.thumbnail(of:for:)`,
-    /// and convert to a `CGImage`.
-    func thumbnail(_ doc: PDFDocument, pageIndex: Int) -> CGImage? {
+    /// A small picture of the page, its longer side `pixels` long. PDFKit's own
+    /// thumbnails come at twice the size asked for.
+    func thumbnail(_ doc: PDFDocument, pageIndex: Int, pixels: Int = 450) -> CGImage? {
         guard let page = doc.page(at: pageIndex) else { return nil }
-        let bounds = page.bounds(for: .mediaBox)
-        // Preserve aspect: bound the longer edge to thumbMaxPixel.
-        let maxEdge = CGFloat(ReaderConstants.thumbMaxPixel)
-        let longer = max(bounds.width, bounds.height)
-        let scale = longer > 0 ? maxEdge / longer : 1
-        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        let nsImage = page.thumbnail(of: size, for: .mediaBox)
-        var proposedRect = CGRect(origin: .zero, size: nsImage.size)
-        return nsImage.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
+        let shown = Self.shownSize(page), scale = CGFloat(pixels) / max(shown.width, shown.height, 1)
+        return renderPage(doc, index: pageIndex, pixelSize: CGSize(width: shown.width * scale, height: shown.height * scale))
+            .flatMap(PageDecoder.image(from:))
     }
 
-    /// Approximate natural size of a PDF page (mediaBox × 2), used for layout
-    /// before the page is decoded. Mirrors the former
-    /// `PageSource.naturalSize`'s `.pdf` branch.
+    /// The page's size at two pixels per point, for the layout.
     func naturalSize(_ doc: PDFDocument, index: Int) -> CGSize {
         guard let page = doc.page(at: index) else { return CGSize(width: 1, height: 1) }
-        let b = page.bounds(for: .mediaBox)
-        return CGSize(width: b.width * 2, height: b.height * 2)
+        let shown = Self.shownSize(page)
+        return CGSize(width: shown.width * 2, height: shown.height * 2)
+    }
+
+    /// The page as a reader sees it: without the print margins, and turned upright.
+    private static func shownSize(_ page: PDFPage) -> CGSize {
+        let box = page.bounds(for: .cropBox).size
+        return page.rotation % 180 == 0 ? box : CGSize(width: box.height, height: box.width)
     }
 
     /// Number of pages in the document.
